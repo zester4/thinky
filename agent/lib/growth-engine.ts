@@ -79,8 +79,17 @@ export interface GrowthCallOptions {
   domainMatch?: "strict";
   complete?: boolean;
   prefer?: string[];
+  adHashes?: boolean;
   extraHeaders?: Record<string, string>;
   signal?: AbortSignal;
+}
+
+export interface GrowthBudgetSummary {
+  period: string;
+  spentUsd: number;
+  reservedUsd: number;
+  capUsd: number;
+  remainingUsd: number;
 }
 
 export interface GrowthCallResult {
@@ -98,8 +107,21 @@ export interface GrowthCallResult {
   advice?: string;
   ignoredFilters?: string[];
   asyncDescriptor?: unknown;
+  /** True when treg answered from the team's own provider key after a catalog key failed. */
+  ownKeyFallback?: boolean;
+  /** True when treg answered HTTP 402: no valid token, so the call was not run. */
+  paymentRequired?: boolean;
+  /** Set when the customer's monthly cap blocked the call before treg was contacted. */
+  budgetExceeded?: boolean;
+  /** Customer's month-to-date spend after this call settled. */
+  budget?: GrowthBudgetSummary;
   error?: string;
 }
+
+const MICRO_PER_USD = 1_000_000;
+const UNATTRIBUTED_BUCKET = "unattributed";
+/** Reserved per call when the caller gives no maxCostUsd. Cheaper calls release the rest. */
+const DEFAULT_CALL_RESERVE_USD = 0.25;
 
 /**
  * Normalizes customer tag for X-Treg-Meta header.
@@ -241,6 +263,132 @@ export async function callGrowthTool(
     );
   }
 
+  // Calls with no customer share one bucket, so they are still capped and cannot bypass the limit.
+  const customerId = options.customerId || UNATTRIBUTED_BUCKET;
+  const reserveMicro = usdToMicro(options.maxCostUsd ?? DEFAULT_CALL_RESERVE_USD);
+  const toolId = options.toolId.trim();
+
+  let reservation: { ok: boolean; state: BudgetState };
+  try {
+    reservation = await budgetRequest<{ ok: boolean; state: BudgetState }>("reserve", {
+      customerId,
+      micro: reserveMicro,
+    });
+  }
+  catch (error) {
+    // Fail closed: when the cap cannot be checked, the paid call is not made.
+    return {
+      toolId,
+      success: false,
+      httpStatus: 503,
+      data: undefined,
+      error: `Growth budget check is unavailable, so the call was not made (${error instanceof Error ? error.message : "unknown error"}).`,
+    };
+  }
+
+  if (!reservation.ok) {
+    const state = reservation.state;
+    return {
+      toolId,
+      success: false,
+      httpStatus: 429,
+      data: undefined,
+      budgetExceeded: true,
+      budget: toBudgetSummary(state),
+      error: `Monthly Growth Engine budget reached: $${(state.spentMicro / MICRO_PER_USD).toFixed(2)} spent and $${(state.reservedMicro / MICRO_PER_USD).toFixed(2)} reserved of a $${(state.capMicro / MICRO_PER_USD).toFixed(2)} cap. The call was not made.`,
+    };
+  }
+
+  let result: GrowthCallResult | undefined;
+  let thrown: unknown;
+  let actualMicro = 0;
+  try {
+    result = await executeGrowthCall(options, token);
+    // Failed calls are not charged, so only successful calls count toward the cap.
+    actualMicro = result.success ? result.costMicro ?? 0 : 0;
+  }
+  catch (error) {
+    thrown = error;
+  }
+
+  // Always release the reservation, even when the call threw or was aborted.
+  let state: BudgetState | undefined;
+  try {
+    state = await budgetRequest<BudgetState>("settle", {
+      customerId,
+      reservedMicro: reserveMicro,
+      actualMicro,
+    });
+  }
+  catch (error) {
+    console.error("[growth] could not settle budget reservation", error);
+  }
+
+  if (thrown) throw thrown;
+  return { ...result!, budget: state ? toBudgetSummary(state) : undefined };
+}
+
+/** Month-to-date spend for a customer, from the same ledger the caps use. */
+export async function getGrowthCustomerSpend(customerId: string): Promise<GrowthBudgetSummary> {
+  const state = await budgetRequest<BudgetState>("spend", { customerId });
+  return toBudgetSummary(state);
+}
+
+type BudgetState = { period: string; spentMicro: number; reservedMicro: number; capMicro: number };
+
+function usdToMicro(usd: number): number {
+  return Math.ceil(usd * MICRO_PER_USD);
+}
+
+function toBudgetSummary(state: BudgetState): GrowthBudgetSummary {
+  return {
+    period: state.period,
+    spentUsd: state.spentMicro / MICRO_PER_USD,
+    reservedUsd: state.reservedMicro / MICRO_PER_USD,
+    capUsd: state.capMicro / MICRO_PER_USD,
+    remainingUsd: Math.max(0, (state.capMicro - state.spentMicro - state.reservedMicro) / MICRO_PER_USD),
+  };
+}
+
+/**
+ * Calls an internal budget route on the Nuxt app. Loaded lazily so the engine can be tested
+ * without the app's environment. Any non-OK response throws.
+ */
+let budgetHandlerForTests: ((action: string, body: Record<string, unknown>) => Promise<unknown>) | undefined;
+
+/** Test seam: replaces the budget route calls. Pass undefined to restore the real client. */
+export function setGrowthBudgetHandler(
+  handler: ((action: string, body: Record<string, unknown>) => Promise<unknown>) | undefined,
+): void {
+  budgetHandlerForTests = handler;
+}
+
+async function budgetRequest<T>(
+  action: "reserve" | "settle" | "spend",
+  body: Record<string, unknown>,
+): Promise<T> {
+  if (budgetHandlerForTests) return (await budgetHandlerForTests(action, body)) as T;
+
+  const { appOrigin, internalHeaders } = await import("./internal-api.js");
+  const base = `${appOrigin()}/api/internal/growth`;
+  const init: RequestInit = action === "spend"
+    ? { method: "GET", headers: internalHeaders() }
+    : { method: "POST", headers: internalHeaders(), body: JSON.stringify(body) };
+  const url = action === "spend"
+    ? `${base}/spend?customerId=${encodeURIComponent(String(body.customerId))}`
+    : `${base}/${action}`;
+
+  const response = await fetch(url, init);
+  if (!response.ok) {
+    throw new Error(`budget ${action} failed with HTTP ${response.status}`);
+  }
+  return (await response.json()) as T;
+}
+
+async function executeGrowthCall(
+  options: GrowthCallOptions,
+  token: string,
+): Promise<GrowthCallResult> {
   const toolId = options.toolId.trim();
   const path = toolId.startsWith("/") ? toolId.slice(1) : toolId;
   const url = new URL(`/call/${path}`, TREG_BASE_URL);
@@ -299,6 +447,10 @@ export async function callGrowthTool(
     headers["Cache-Control"] = "no-cache";
   }
 
+  if (options.adHashes) {
+    headers["X-Treg-Route-Ad-Hashes"] = "true";
+  }
+
   const method = (options.method || (options.data ? "POST" : "GET")).toUpperCase();
   let bodyPayload: string | undefined;
 
@@ -324,6 +476,7 @@ export async function callGrowthTool(
     ? response.headers.get("X-Treg-Domain-Match") === "true"
     : undefined;
   const replayed = response.headers.get("X-Treg-Idempotent-Replay") === "true";
+  const ownKeyFallback = response.headers.get("X-Treg-Served-Via") === "own-key-fallback";
 
   let ignoredFilters: string[] | undefined;
   const ignoredHeader = response.headers.get("X-Treg-Ignored-Filters");
@@ -418,7 +571,10 @@ export async function callGrowthTool(
   if (!response.ok) {
     const isTregError = response.headers.get("X-Treg-Error") === "1";
     let errorMessage: string;
-    if (typeof responseBody === "object" && responseBody !== null) {
+    if (response.status === 402) {
+      errorMessage = "treg returned HTTP 402 (payment required). The request had no valid TREG_TOKEN, so treg did not run it. Check the token; this app does not pay per call.";
+    }
+    else if (typeof responseBody === "object" && responseBody !== null) {
       const errObj = responseBody as Record<string, unknown>;
       errorMessage = (errObj.message || errObj.error || errObj.detail || JSON.stringify(responseBody)) as string;
     } else {
@@ -439,6 +595,8 @@ export async function callGrowthTool(
       advice,
       ignoredFilters,
       asyncDescriptor,
+      ownKeyFallback,
+      paymentRequired: response.status === 402,
       data: responseBody,
       error: `[${isTregError ? "GrowthEngine" : "Provider"} ${response.status}] ${errorMessage}`,
     };
@@ -458,8 +616,31 @@ export async function callGrowthTool(
     advice,
     ignoredFilters,
     asyncDescriptor,
+    ownKeyFallback,
     data: responseBody,
   };
+}
+
+/** Extracts media file URLs (images, video, audio) from a treg result, for media tools. */
+export function extractMediaUrls(value: unknown): string[] {
+  const found = new Set<string>();
+  const pattern = /^https:\/\/\S+\.(?:png|jpe?g|webp|gif|mp4|webm|mov|mp3|wav|m4a)(?:\?\S*)?$/i;
+
+  const walk = (node: unknown, depth: number) => {
+    if (depth > 12 || node === null || node === undefined) return;
+    if (typeof node === "string") {
+      if (pattern.test(node.trim())) found.add(node.trim());
+    }
+    else if (Array.isArray(node)) {
+      for (const item of node) walk(item, depth + 1);
+    }
+    else if (typeof node === "object") {
+      for (const item of Object.values(node as Record<string, unknown>)) walk(item, depth + 1);
+    }
+  };
+
+  walk(value, 0);
+  return [...found];
 }
 
 /**

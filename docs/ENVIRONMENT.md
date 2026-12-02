@@ -153,6 +153,12 @@ Gives the agent access to 4,100+ tools across 123+ providers for B2B leads, peop
 
 On Vercel, set `TREG_TOKEN` on the `eve` service (or both services). Customer attribution is automatically tagged with `X-Treg-Meta: customer=<principalId>`.
 
+### `GROWTH_MONTHLY_CAP_USD` (optional)
+
+Monthly Growth Engine spend cap per customer, in USD. Default `10`. Each call reserves its `maxCostUsd` (or $0.25 when none is given) before treg is contacted, and records the real cost after. A call that would exceed the cap is refused without contacting treg. Spend is stored in the `growth_spend` table per customer per UTC month. Set `cap_micro` on a row to override one customer's cap. If the budget cannot be checked, paid calls are refused (fail closed).
+
+The cap uses the same `INTERNAL_API_SECRET` as the other internal routes.
+
 ## Recall.ai Meeting Facilitator & Transcripts (optional)
 
 Enables Thinky to join Zoom, Google Meet, Microsoft Teams, and Webex calls, speak with participants, and save a transcript. Recall's native Deepgram Voice Agent handles live listening and speech, while a generated JPEG avatar appears as the bot's video tile. Recall separately uses Deepgram for real-time transcript events and post-meeting transcript artifacts.
