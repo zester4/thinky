@@ -7,8 +7,9 @@ export async function fetchTelegramLinkForMember(telegramUserId: string): Promis
     { headers: internalHeaders() },
   );
 
+  // A failed lookup is an error, not "not linked": a linked user must not be told they aren't.
   if (!response.ok) {
-    return undefined;
+    throw new Error(`Telegram link lookup failed with HTTP ${response.status}`);
   }
 
   const body = await response.json() as { link: TelegramLinkRecord | null };
