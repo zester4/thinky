@@ -11,7 +11,25 @@ import {
   getGrowthBalance,
   markGrowthCall,
   listGrowthTools,
+  extractMediaUrls,
+  setGrowthBudgetHandler,
 } from "../agent/lib/growth-engine.ts";
+
+// In-memory stand-in for the Nuxt budget routes, so tests never reach the app.
+const ledger = { reserved: 0, spent: 0, cap: 10_000_000 };
+const ledgerHandler = async (action, body) => {
+  if (action === "reserve") {
+    const ok = ledger.spent + ledger.reserved + body.micro <= ledger.cap;
+    if (ok) ledger.reserved += body.micro;
+    return { ok, state: { period: "2026-12", ...ledger, spentMicro: ledger.spent, reservedMicro: ledger.reserved, capMicro: ledger.cap } };
+  }
+  if (action === "settle") {
+    ledger.reserved = Math.max(0, ledger.reserved - body.reservedMicro);
+    ledger.spent += body.actualMicro;
+  }
+  return { period: "2026-12", spentMicro: ledger.spent, reservedMicro: ledger.reserved, capMicro: ledger.cap };
+};
+setGrowthBudgetHandler(ledgerHandler);
 
 test("sanitizeMetaValue cleans customer tag values according to treg specs", () => {
   assert.equal(sanitizeMetaValue("user_123:workspace-9.alpha"), "user_123:workspace-9.alpha");
@@ -496,4 +514,63 @@ test("listGrowthTools reads registered team tools", async () => {
     if (prevToken === undefined) delete process.env.TREG_TOKEN;
     else process.env.TREG_TOKEN = prevToken;
   }
+});
+
+test("callGrowthTool flags own-key fallback and HTTP 402 without a customer", async () => {
+  const originalFetch = globalThis.fetch;
+  const originalToken = process.env.TREG_TOKEN;
+  process.env.TREG_TOKEN = "test-token";
+  try {
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json", "X-Treg-Served-Via": "own-key-fallback", "X-Treg-Cost-Micro": "2500" },
+      });
+    const served = await callGrowthTool({ toolId: "treg.web.search" });
+    assert.equal(served.ownKeyFallback, true);
+    assert.equal(served.costUsd, 0.0025);
+
+    globalThis.fetch = async () => new Response("payment required", { status: 402 });
+    const unpaid = await callGrowthTool({ toolId: "treg.web.search" });
+    assert.equal(unpaid.success, false);
+    assert.equal(unpaid.paymentRequired, true);
+    assert.match(unpaid.error, /402/);
+  }
+  finally {
+    globalThis.fetch = originalFetch;
+    process.env.TREG_TOKEN = originalToken;
+  }
+});
+
+test("callGrowthTool fails closed without calling treg when the budget cannot be checked", async () => {
+  const originalFetch = globalThis.fetch;
+  const originalToken = process.env.TREG_TOKEN;
+  process.env.TREG_TOKEN = "test-token";
+  const calls = [];
+  try {
+    globalThis.fetch = async (url) => {
+      calls.push(String(url));
+      return new Response("{}", { status: 200 });
+    };
+    setGrowthBudgetHandler(async () => { throw new Error("database unreachable"); });
+    const result = await callGrowthTool({ toolId: "treg.people.search", customerId: "user_1" });
+    setGrowthBudgetHandler(undefined);
+    assert.equal(result.success, false);
+    assert.equal(result.httpStatus, 503);
+    assert.match(result.error, /budget check is unavailable/);
+    assert.equal(calls.some((url) => url.includes("/call/")), false, "a paid call must not be made");
+  }
+  finally {
+    globalThis.fetch = originalFetch;
+    process.env.TREG_TOKEN = originalToken;
+    setGrowthBudgetHandler(ledgerHandler);
+  }
+});
+
+test("extractMediaUrls returns nested media links once", () => {
+  const urls = extractMediaUrls({
+    output: { image: "https://cdn.example.com/a.png", frames: ["https://cdn.example.com/b.mp4?x=1", "https://cdn.example.com/a.png"] },
+    note: "see https://example.com/page.html",
+  });
+  assert.deepEqual(urls.sort(), ["https://cdn.example.com/a.png", "https://cdn.example.com/b.mp4?x=1"]);
 });

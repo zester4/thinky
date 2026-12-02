@@ -16,6 +16,11 @@ export default defineTool({
       .optional()
       .default(true)
       .describe("If true, automatically verifies mailbox deliverability in the same call."),
+    adHashes: z
+      .boolean()
+      .optional()
+      .default(false)
+      .describe("If true, also returns ad-platform hashes (for example, to build a custom audience on Meta or Google). Only for audiences you have a lawful basis to contact."),
   }),
   outputSchema: z.object({
     success: z.boolean(),
@@ -23,12 +28,15 @@ export default defineTool({
     verified: z.boolean().optional(),
     domainMatch: z.boolean().optional(),
     verificationVerdict: z.string().optional(),
+    adHashes: z.record(z.string(), z.unknown()).optional(),
     servedBy: z.string().optional(),
     costUsd: z.number().optional(),
+    budget: z.object({ period: z.string(), spentUsd: z.number(), reservedUsd: z.number(), capUsd: z.number(), remainingUsd: z.number() }).optional(),
+    budgetExceeded: z.boolean().optional(),
     data: z.unknown().optional(),
     error: z.string().optional(),
   }),
-  async execute({ firstName, lastName, fullName, domain, linkedinUrl, verifyEmail }, ctx) {
+  async execute({ firstName, lastName, fullName, domain, linkedinUrl, verifyEmail, adHashes }, ctx) {
     try {
       const customerId = ctx.session?.auth?.current?.principalId;
 
@@ -48,6 +56,7 @@ export default defineTool({
         toolId: "treg.people.email.find",
         method: "POST",
         data: payload,
+        adHashes,
         extraHeaders,
         customerId,
         signal: ctx.abortSignal,
@@ -58,6 +67,7 @@ export default defineTool({
           success: false,
           costUsd: result.costUsd,
           servedBy: result.servedBy,
+          budgetExceeded: result.budgetExceeded,
           error: result.error,
         };
       }
@@ -65,6 +75,7 @@ export default defineTool({
       let email: string | undefined;
       let verified: boolean | undefined;
       let verificationVerdict: string | undefined;
+      let hashes: Record<string, unknown> | undefined;
 
       if (result.data && typeof result.data === "object") {
         const body = result.data as Record<string, unknown>;
@@ -73,6 +84,8 @@ export default defineTool({
         verified = output.verified as boolean | undefined;
 
         const tregMeta = (body._treg as Record<string, unknown>) || {};
+        const adBlock = (tregMeta.ad_hashes ?? output.ad_hashes) as Record<string, unknown> | undefined;
+        if (adBlock && typeof adBlock === "object") hashes = adBlock;
         const verification = tregMeta.verification as Record<string, unknown> | undefined;
         if (verification) {
           verificationVerdict = verification.verdict as string | undefined;
@@ -87,8 +100,10 @@ export default defineTool({
         verified,
         domainMatch: result.domainMatch,
         verificationVerdict,
+        adHashes: hashes,
         servedBy: result.servedBy,
         costUsd: result.costUsd,
+        budget: result.budget,
         data: result.data,
       };
     } catch (error) {

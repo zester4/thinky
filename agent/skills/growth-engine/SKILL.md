@@ -20,6 +20,11 @@ Growth Engine connects your agent to over 4,200 catalog tools across 139+ provid
 - **`growth_review`**: Rate a tool call's usefulness (`useful`, `partly`, `not_useful`, `not_sure`) with optional feedback by `callId`.
 - **`growth_request`**: Submit a feature request or feedback when a data capability is missing from the catalog.
 - **`growth_balance`**: Check available credits and recent billing status.
+- **`growth_spend`**: Show this customer's month-to-date spend, reserved amount, cap, and remaining budget.
+- **`growth_verify_phone_owner`**: Check that a phone number belongs to a named person (not just that the line is live). Uses `millionphones.people.contact.verify`.
+- **`growth_media`**: Run an image, video, or audio generation task and wait for it. Requires `maxCostUsd` and returns media URLs.
+
+Every call that carries a customer is checked against the monthly cap before treg is contacted, and its real cost is recorded after. `ownKeyFallback` marks calls served on the team's own key, and `paymentRequired` marks a missing or invalid token (HTTP 402).
 
 ### 2. Direct 1-Shot Action Tools (Instant Execution)
 - **`growth_find_leads`**: Find B2B prospects by job titles, industry, company domains, seniority, or geography.

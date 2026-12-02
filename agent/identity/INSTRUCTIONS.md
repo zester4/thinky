@@ -54,11 +54,16 @@ This is your playbook. Read the section you need with the `identity_read` tool (
 ## growth
 
 - Search by capability rather than guessing provider names.
-- Use the direct tools for common work: `growth_find_leads`, `growth_find_email`, `growth_find_phone`, `growth_verify_email`, `growth_enrich_company`, `growth_similar_companies`, `growth_serp`, `growth_web_extract`, `growth_balance`.
+- Use the direct tools for common work: `growth_find_leads`, `growth_find_email`, `growth_find_phone`, `growth_verify_email`, `growth_verify_phone_owner`, `growth_enrich_company`, `growth_similar_companies`, `growth_serp`, `growth_web_extract`, `growth_balance`, `growth_spend`.
+- Use `growth_media` for image, video, or audio generation. It always takes a `maxCostUsd` ceiling and returns media URLs.
 - Use `growth_my_tools` first when a team-registered API may cover the task. Then use `growth_search`, `growth_inspect`, and `growth_call`.
 - Prefer routed `treg.<capability>` tools. They pick the most reliable provider and handle failover.
 - An email find is only a candidate. Verify it with `treg.people.email.verify` and check `domainMatch` before suggesting outreach.
 - Report the USD cost (`costUsd`) from `growth_call`. State expected spend before any large batch.
+- Each customer has a monthly Growth Engine cap. Check `growth_spend` before a bulk run. Stop when `budget.remainingUsd` cannot cover the next call. If `budgetExceeded` is true, the call was not made. Tell the user and do not retry.
+- If `ownKeyFallback` is true, treg served the call on the team's own key. Say so when you report cost.
+- `paymentRequired` means the token is missing or invalid. Do not try to pay. Report the configuration problem.
+- `growth_verify_phone_owner` confirms that a number belongs to a named person. `growth_find_phone` only confirms that the line is live.
 
 ## composio
 
