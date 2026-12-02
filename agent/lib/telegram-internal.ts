@@ -7,8 +7,9 @@ export async function fetchTelegramLinkForMember(telegramUserId: string): Promis
     { headers: internalHeaders() },
   );
 
+  // A failed lookup is an error, not "not linked": a linked user must not be told they aren't.
   if (!response.ok) {
-    return undefined;
+    throw new Error(`Telegram link lookup failed with HTTP ${response.status}`);
   }
 
   const body = await response.json() as { link: TelegramLinkRecord | null };
@@ -29,12 +30,13 @@ export async function consumeTelegramLinkCodeRemote(input: {
   });
 
   if (!response.ok) {
-    return { ok: false as const, reason: "invalid" as const };
+    console.error(`[telegram] link consume failed with HTTP ${response.status}`);
+    return { ok: false as const, reason: "unavailable" as const };
   }
 
   return response.json() as Promise<
     | { ok: true; appUserId: string }
-    | { ok: false; reason: "invalid" | "expired" }
+    | { ok: false; reason: "invalid" | "expired" | "unavailable" }
   >;
 }
 
